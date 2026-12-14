@@ -7,6 +7,7 @@ mocks between the leader run and the replay simulates a validator that
 sees different external data.
 """
 
+import hashlib
 import json
 import re
 
@@ -14,6 +15,8 @@ from tests.direct.conftest import to_hex
 
 URL_EXAMPLE = "https://example.com/"
 URL_STATUS = "https://www.githubstatus.com/"
+# A different endpoint an attacker can point the same service name at.
+URL_CONFLICT = "https://mirror.example.net/"
 SERVICE = "Example"
 MARKER = "Example Domain"
 
@@ -44,6 +47,18 @@ def _attest_up(vm, contract, request_id=1, page=PAGE_EXAMPLE, status="operationa
     return contract.attest_uptime(request_id)
 
 
+def _latest(contract, service=SERVICE, url=URL_EXAMPLE, marker=MARKER):
+    return contract.get_latest_attestation(service, url, marker)
+
+
+def _status(contract, service=SERVICE, url=URL_EXAMPLE, marker=MARKER):
+    return contract.service_status(service, url, marker)
+
+
+def _summary(contract, service=SERVICE, url=URL_EXAMPLE, marker=MARKER):
+    return contract.uptime_summary(service, url, marker)
+
+
 # -- requests ------------------------------------------------------------
 
 
@@ -55,12 +70,14 @@ def test_request_stores_request(direct_vm, direct_deploy, direct_alice):
 
     assert result["request_id"] == 1
     assert result["status"] == "REQUESTED"
+    assert len(result["series_id"]) == 64
 
     req = contract.get_request(1)
     assert req["service_name"] == SERVICE
     assert req["service_key"] == "EXAMPLE"
     assert req["url"] == URL_EXAMPLE
     assert req["expected_marker"] == MARKER
+    assert req["series_id"] == result["series_id"]
     assert req["requester"] == to_hex(direct_alice)
     assert req["requested_at"] > 0
     assert req["status"] == "REQUESTED"
@@ -137,16 +154,24 @@ def test_attest_up_stores_verdict_and_validity(direct_vm, direct_deploy, direct_
     assert att["verdict"] == "UP"
     assert att["http_status"] == 200
     assert att["marker_found"] is True
+    # The attestation carries the full identity of its series.
+    assert att["url"] == URL_EXAMPLE
+    assert att["expected_marker"] == MARKER
+    assert att["series_id"] == result["series_id"]
+    assert att["series_id"] == contract.get_request(1)["series_id"]
     assert att["verified_by"] == to_hex(direct_alice)
     assert att["verified_at"] > 0
     # One hour of validity, in seconds.
     assert att["valid_until"] == att["verified_at"] + 3600
 
     assert contract.get_request(1)["status"] == "ATTESTED"
-    assert contract.get_latest_attestation(SERVICE)["attestation_id"] == 1
-    status = contract.service_status(SERVICE)
+    assert _latest(contract)["attestation_id"] == 1
+    status = _status(contract)
     assert status["fresh"] is True
     assert status["verdict"] == "UP"
+    assert status["series_id"] == att["series_id"]
+    assert status["url"] == URL_EXAMPLE
+    assert status["expected_marker"] == MARKER
 
 
 def test_attest_degraded_when_page_reports_problems(direct_vm, direct_deploy):
@@ -276,7 +301,7 @@ def test_attest_twice_and_unknown_ids_rejected(direct_vm, direct_deploy):
     with direct_vm.expect_revert("[EXPECTED]"):
         contract.get_attestation(999)
     with direct_vm.expect_revert("[EXPECTED]"):
-        contract.get_latest_attestation("Nonexistent Service")
+        contract.get_latest_attestation("Nonexistent Service", URL_EXAMPLE, MARKER)
 
 
 # -- views ---------------------------------------------------------------
@@ -285,7 +310,7 @@ def test_attest_twice_and_unknown_ids_rejected(direct_vm, direct_deploy):
 def test_service_status_for_unknown_service(direct_vm, direct_deploy):
     contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
 
-    status = contract.service_status("Nobody")
+    status = contract.service_status("Nobody", URL_EXAMPLE, MARKER)
     assert status["fresh"] is False
     assert status["attestation_id"] == 0
     assert status["verdict"] == ""
@@ -297,12 +322,12 @@ def test_service_status_goes_stale(direct_vm, direct_deploy):
     _request(direct_vm, contract)
     _attest_up(direct_vm, contract)
 
-    assert contract.service_status(SERVICE)["fresh"] is True
+    assert _status(contract)["fresh"] is True
 
     direct_vm.warp("2026-11-23T02:00:00Z")
-    assert contract.service_status(SERVICE)["fresh"] is False
+    assert _status(contract)["fresh"] is False
     # The attestation itself is still readable as history.
-    assert contract.get_latest_attestation(SERVICE)["verdict"] == "UP"
+    assert _latest(contract)["verdict"] == "UP"
 
 
 def test_uptime_summary_counts_verdicts(direct_vm, direct_deploy):
@@ -330,7 +355,8 @@ def test_uptime_summary_counts_verdicts(direct_vm, direct_deploy):
     direct_vm.clear_mocks()
     _attest_up(direct_vm, contract, request_id=4)
 
-    summary = contract.uptime_summary(SERVICE)
+    summary = _summary(contract)
+    assert summary["series_id"] == contract.get_attestation(1)["series_id"]
     assert summary["checks"] == 4
     assert summary["up"] == 2
     assert summary["degraded"] == 1
@@ -342,7 +368,7 @@ def test_uptime_summary_counts_verdicts(direct_vm, direct_deploy):
 def test_uptime_summary_empty_service(direct_vm, direct_deploy):
     contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
 
-    summary = contract.uptime_summary("Nobody")
+    summary = contract.uptime_summary("Nobody", URL_EXAMPLE, MARKER)
     assert summary["checks"] == 0
     assert summary["uptime_pct"] == 0
 
@@ -355,7 +381,7 @@ def test_latest_attestation_is_newest_for_service(direct_vm, direct_deploy):
     direct_vm.clear_mocks()
     _attest_up(direct_vm, contract, request_id=2)
 
-    latest = contract.get_latest_attestation(SERVICE)
+    latest = _latest(contract)
     assert latest["attestation_id"] == 2
     assert latest["request_id"] == 2
 
@@ -373,10 +399,10 @@ def test_services_are_independent(direct_vm, direct_deploy):
     _mock_llm(direct_vm, _classify_answer("operational"))
     contract.attest_uptime(2)
 
-    assert contract.get_latest_attestation(SERVICE)["attestation_id"] == 1
-    assert contract.get_latest_attestation("GitHub Status")["attestation_id"] == 2
-    assert contract.uptime_summary(SERVICE)["checks"] == 1
-    assert contract.uptime_summary("GitHub Status")["checks"] == 1
+    assert _latest(contract)["attestation_id"] == 1
+    assert _latest(contract, "GitHub Status", URL_STATUS, "")["attestation_id"] == 2
+    assert _summary(contract)["checks"] == 1
+    assert _summary(contract, "GitHub Status", URL_STATUS, "")["checks"] == 1
 
 
 def test_list_and_stats(direct_vm, direct_deploy):
@@ -391,10 +417,325 @@ def test_list_and_stats(direct_vm, direct_deploy):
     stats = contract.stats()
     assert stats["requests"] == 2
     assert stats["attestations"] == 1
+    assert stats["series"] == 1
     assert stats["fresh_attestations"] == 1
 
     direct_vm.warp("2026-11-23T02:00:00Z")
     assert contract.stats()["fresh_attestations"] == 0
+
+
+# -- series identity -----------------------------------------------------
+#
+# A probe series is bound to its endpoint/marker identity, not to the
+# service name alone. Each conflict test below first attests a healthy
+# series UP, then has another account reuse the same name with a
+# conflicting URL or marker and attest DOWN, and then checks the
+# selected series through the full identity: status still UP, summary
+# counts unchanged, latest attestation unchanged, and the conflicting
+# probe stored under a different series_id.
+
+
+def _attest_healthy_series(vm, contract, sender):
+    """Attest the healthy Example series UP as attestation 1 and
+    return its series_id."""
+    vm.warp("2026-12-14T00:00:00Z")
+    vm.sender = sender
+    _request(vm, contract)
+    result = _attest_up(vm, contract)
+    assert result["verdict"] == "UP"
+    return result["series_id"]
+
+
+def _assert_selected_series_still_healthy(contract, healthy_series_id):
+    status = contract.service_status(SERVICE, URL_EXAMPLE, MARKER)
+    assert status["series_id"] == healthy_series_id
+    assert status["verdict"] == "UP"
+    assert status["fresh"] is True
+    assert status["attestation_id"] == 1
+
+    summary = contract.uptime_summary(SERVICE, URL_EXAMPLE, MARKER)
+    assert summary["series_id"] == healthy_series_id
+    assert summary["checks"] == 1
+    assert summary["up"] == 1
+    assert summary["degraded"] == 0
+    assert summary["down"] == 0
+    assert summary["uptime_pct"] == 100
+
+    latest = contract.get_latest_attestation(SERVICE, URL_EXAMPLE, MARKER)
+    assert latest["attestation_id"] == 1
+    assert latest["verdict"] == "UP"
+    assert latest["series_id"] == healthy_series_id
+
+
+def test_conflicting_url_cannot_overwrite_selected_series(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    healthy_series_id = _attest_healthy_series(direct_vm, contract, direct_alice)
+
+    # Another account reuses the service name with a different URL.
+    # That endpoint does not serve the marker, so its probe attests
+    # DOWN — in its own series.
+    direct_vm.sender = direct_bob
+    conflict_request = _request(direct_vm, contract, url=URL_CONFLICT)
+    assert conflict_request["series_id"] != healthy_series_id
+    direct_vm.clear_mocks()
+    _mock_page(direct_vm, URL_CONFLICT, "<html><body>Mirror home</body></html>")
+    conflict = contract.attest_uptime(2)
+    assert conflict["verdict"] == "DOWN"
+    assert conflict["series_id"] == conflict_request["series_id"]
+    assert conflict["series_id"] != healthy_series_id
+    assert contract.get_attestation(2)["series_id"] == conflict["series_id"]
+
+    # The selected series is untouched: still UP, same counts, same
+    # latest attestation.
+    _assert_selected_series_still_healthy(contract, healthy_series_id)
+
+    # The conflicting probe is fully visible under its own identity.
+    conflict_status = contract.service_status(SERVICE, URL_CONFLICT, MARKER)
+    assert conflict_status["verdict"] == "DOWN"
+    assert conflict_status["attestation_id"] == 2
+    conflict_summary = contract.uptime_summary(SERVICE, URL_CONFLICT, MARKER)
+    assert conflict_summary["checks"] == 1
+    assert conflict_summary["down"] == 1
+    assert conflict_summary["uptime_pct"] == 0
+    assert contract.get_latest_attestation(SERVICE, URL_CONFLICT, MARKER)[
+        "attestation_id"
+    ] == 2
+
+    # Both series share the name; they are separate entries with
+    # separate counts, never one mixed record.
+    series = contract.list_series()["series"]
+    assert len(series) == 2
+    assert series[0]["series_id"] == healthy_series_id
+    assert series[0]["service_key"] == "EXAMPLE"
+    assert series[0]["checks"] == 1
+    assert series[0]["up"] == 1
+    assert series[0]["latest_verdict"] == "UP"
+    assert series[1]["series_id"] == conflict["series_id"]
+    assert series[1]["service_key"] == "EXAMPLE"
+    assert series[1]["url"] == URL_CONFLICT
+    assert series[1]["checks"] == 1
+    assert series[1]["down"] == 1
+    assert series[1]["latest_verdict"] == "DOWN"
+    assert contract.stats()["series"] == 2
+
+
+def test_absent_marker_cannot_overwrite_selected_series(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    healthy_series_id = _attest_healthy_series(direct_vm, contract, direct_alice)
+
+    # Another account reuses the name and the very same URL but
+    # deliberately drops the marker. Judged on content alone, the
+    # page it reads reports a major outage: DOWN, in the no-marker
+    # series.
+    direct_vm.sender = direct_bob
+    conflict_request = _request(direct_vm, contract, marker="")
+    assert conflict_request["series_id"] != healthy_series_id
+    direct_vm.clear_mocks()
+    _mock_page(direct_vm, URL_EXAMPLE, "Major Outage - the service is unavailable")
+    _mock_llm(direct_vm, _classify_answer("down"))
+    conflict = contract.attest_uptime(2)
+    assert conflict["verdict"] == "DOWN"
+    assert conflict["expected_marker"] == ""
+    assert conflict["series_id"] != healthy_series_id
+
+    _assert_selected_series_still_healthy(contract, healthy_series_id)
+
+    no_marker_status = contract.service_status(SERVICE, URL_EXAMPLE, "")
+    assert no_marker_status["verdict"] == "DOWN"
+    assert no_marker_status["attestation_id"] == 2
+    no_marker_summary = contract.uptime_summary(SERVICE, URL_EXAMPLE, "")
+    assert no_marker_summary["checks"] == 1
+    assert no_marker_summary["down"] == 1
+    assert contract.get_latest_attestation(SERVICE, URL_EXAMPLE, "")[
+        "attestation_id"
+    ] == 2
+    assert len(contract.list_series()["series"]) == 2
+
+
+def test_wrong_marker_cannot_overwrite_selected_series(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    healthy_series_id = _attest_healthy_series(direct_vm, contract, direct_alice)
+
+    # Same name, same URL, a marker the healthy page does not serve:
+    # DOWN by the missing marker, in its own series.
+    direct_vm.sender = direct_bob
+    wrong_marker = "This Text Is Not On The Page"
+    conflict_request = _request(direct_vm, contract, marker=wrong_marker)
+    assert conflict_request["series_id"] != healthy_series_id
+    direct_vm.clear_mocks()
+    _mock_page(direct_vm, URL_EXAMPLE, PAGE_EXAMPLE)
+    conflict = contract.attest_uptime(2)
+    assert conflict["verdict"] == "DOWN"
+    assert conflict["series_id"] != healthy_series_id
+    assert contract.get_attestation(2)["expected_marker"] == wrong_marker
+
+    _assert_selected_series_still_healthy(contract, healthy_series_id)
+
+    assert contract.service_status(SERVICE, URL_EXAMPLE, wrong_marker)[
+        "verdict"
+    ] == "DOWN"
+    wrong_summary = contract.uptime_summary(SERVICE, URL_EXAMPLE, wrong_marker)
+    assert wrong_summary["checks"] == 1
+    assert wrong_summary["down"] == 1
+    assert contract.get_latest_attestation(SERVICE, URL_EXAMPLE, wrong_marker)[
+        "attestation_id"
+    ] == 2
+
+
+def test_series_id_is_stable_across_name_spelling_and_requester(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+
+    # The identity is a plain SHA-256 over the domain tag, the
+    # normalized service key, the exact URL, and the exact marker.
+    expected = hashlib.sha256(
+        b"service-uptime-series/v1\nEXAMPLE\nhttps://example.com/\nExample Domain"
+    ).hexdigest()
+    for spelling in ("Example", "  example  ", "EXAMPLE"):
+        identity = contract.series_id_for(spelling, URL_EXAMPLE, MARKER)
+        assert identity["series_id"] == expected
+        assert identity["service_key"] == "EXAMPLE"
+        assert identity["url"] == URL_EXAMPLE
+        assert identity["expected_marker"] == MARKER
+
+    # Two accounts requesting the same identity land in one series,
+    # and their probes aggregate together.
+    direct_vm.sender = direct_alice
+    first = _request(direct_vm, contract)
+    direct_vm.sender = direct_bob
+    second = _request(direct_vm, contract, service=" example ")
+    assert first["series_id"] == expected
+    assert second["series_id"] == expected
+
+    _attest_up(direct_vm, contract, request_id=1)
+    direct_vm.clear_mocks()
+    _attest_up(direct_vm, contract, request_id=2)
+
+    summary = _summary(contract)
+    assert summary["series_id"] == expected
+    assert summary["checks"] == 2
+    assert summary["up"] == 2
+    assert _latest(contract)["attestation_id"] == 2
+    series = contract.list_series()["series"]
+    assert len(series) == 1
+    assert series[0]["checks"] == 2
+
+
+def test_series_id_distinguishes_each_identity_field(direct_vm, direct_deploy):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    base = contract.series_id_for(SERVICE, URL_EXAMPLE, MARKER)["series_id"]
+
+    variants = [
+        ("Example Mirror", URL_EXAMPLE, MARKER),  # different name
+        (SERVICE, URL_CONFLICT, MARKER),  # different host
+        (SERVICE, "https://example.com/status", MARKER),  # different path
+        (SERVICE, "https://EXAMPLE.com/", MARKER),  # URL compared exactly
+        (SERVICE, URL_EXAMPLE, ""),  # marker deliberately absent
+        (SERVICE, URL_EXAMPLE, "example domain"),  # marker compared exactly
+        (SERVICE, URL_EXAMPLE, "Example Domain "),  # trailing space matters
+    ]
+    variant_ids = [
+        contract.series_id_for(name, url, marker)["series_id"]
+        for name, url, marker in variants
+    ]
+    assert base not in variant_ids
+    assert len(set(variant_ids)) == len(variants)
+
+    # An invalid identity is rejected, never silently mapped onto
+    # some existing series.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        contract.series_id_for("   ", URL_EXAMPLE, MARKER)
+    with direct_vm.expect_revert("[EXPECTED]"):
+        contract.series_id_for(SERVICE, "http://example.com/", MARKER)
+    with direct_vm.expect_revert("[EXPECTED]"):
+        contract.series_id_for(SERVICE, URL_EXAMPLE, "line one\nline two")
+    with direct_vm.expect_revert("[EXPECTED]"):
+        contract.service_status(SERVICE, "http://example.com/", MARKER)
+    with direct_vm.expect_revert("[EXPECTED]"):
+        contract.uptime_summary("", URL_EXAMPLE, MARKER)
+
+
+def test_identity_views_never_fall_back_to_the_name(
+    direct_vm, direct_deploy, direct_alice
+):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    healthy_series_id = _attest_healthy_series(direct_vm, contract, direct_alice)
+
+    # Identities that share the name (or the URL) with the healthy
+    # series but were never attested select nothing: the views do
+    # not fall back to the healthy probe just because the name
+    # matches.
+    unattested = [
+        (SERVICE, URL_CONFLICT, MARKER),
+        (SERVICE, URL_EXAMPLE, ""),
+        (SERVICE, URL_EXAMPLE, "This Text Is Not On The Page"),
+        ("Nobody", URL_EXAMPLE, MARKER),
+    ]
+    for name, url, marker in unattested:
+        status = contract.service_status(name, url, marker)
+        assert status["verdict"] == ""
+        assert status["fresh"] is False
+        assert status["attestation_id"] == 0
+        assert status["series_id"] == contract.series_id_for(name, url, marker)[
+            "series_id"
+        ]
+        assert status["series_id"] != healthy_series_id
+
+        summary = contract.uptime_summary(name, url, marker)
+        assert summary["checks"] == 0
+        assert summary["uptime_pct"] == 0
+
+        with direct_vm.expect_revert("[EXPECTED]"):
+            contract.get_latest_attestation(name, url, marker)
+
+    _assert_selected_series_still_healthy(contract, healthy_series_id)
+
+
+def test_list_series_aggregates_counts_per_series(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    healthy_series_id = _attest_healthy_series(direct_vm, contract, direct_alice)
+
+    # A second probe of the same identity joins the healthy series.
+    _request(direct_vm, contract)
+    direct_vm.clear_mocks()
+    _attest_up(direct_vm, contract, request_id=2)
+
+    # A conflicting-URL probe under the same name does not.
+    direct_vm.sender = direct_bob
+    _request(direct_vm, contract, url=URL_CONFLICT)
+    direct_vm.clear_mocks()
+    _mock_page(direct_vm, URL_CONFLICT, "", status=503)
+    contract.attest_uptime(3)
+
+    series = contract.list_series()["series"]
+    assert len(series) == 2
+    healthy, conflict = series
+    assert healthy["series_id"] == healthy_series_id
+    assert healthy["checks"] == 2
+    assert healthy["up"] == 2
+    assert healthy["down"] == 0
+    assert healthy["latest_attestation_id"] == 2
+    assert healthy["latest_verdict"] == "UP"
+    assert conflict["checks"] == 1
+    assert conflict["down"] == 1
+    assert conflict["latest_attestation_id"] == 3
+    assert conflict["latest_verdict"] == "DOWN"
+
+    summary = _summary(contract)
+    assert summary["checks"] == 2
+    assert summary["uptime_pct"] == 100
+    stats = contract.stats()
+    assert stats["attestations"] == 3
+    assert stats["series"] == 2
 
 
 # -- SLA agreements ------------------------------------------------------

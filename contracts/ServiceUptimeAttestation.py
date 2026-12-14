@@ -37,9 +37,26 @@ Probes are point-in-time records, and an attestation is fresh for one
 hour after verification — after that it stays readable as history but
 a new probe is needed for the current status. The uptime summary is
 derived by deterministic code from the stored probes: it counts how
-many probes for a service came back UP, DEGRADED, and DOWN, and the
+many probes in one series came back UP, DEGRADED, and DOWN, and the
 uptime percentage counts only UP probes against the total, so a
 degraded probe never inflates the number.
+
+A probe series is bound to a stable endpoint/marker identity, never
+to the service name alone. The series_id is the SHA-256 hex digest of
+the normalized service key (the name stripped, whitespace collapsed,
+uppercased), the exact URL, and the exact expected marker — an empty
+marker is its own identity, distinct from any present marker. Every
+request and attestation stores its series_id, and the status,
+summary, and latest-attestation views select a series by that full
+identity: the caller must supply service_name, url, and
+expected_marker, and only probes whose stored series_id matches are
+read or counted. Anyone may still reuse a service name with a
+different URL, a different marker, or a deliberately absent marker —
+but that probe lands in a different series, so it cannot overwrite
+the current status of the selected series or be mixed into its
+summary. There is deliberately no name-only lookup: a name is a
+label anyone can reuse, while the identity a reader pins is the
+endpoint and marker they actually trust.
 
 On top of the registry sits an SLA agreement layer. A provider locks
 a payout against one service, one coverage window, and one configured
@@ -141,13 +158,22 @@ PAGE_DOWN = "down"
 class UptimeRequest:
     request_id: u256
     service_name: str
-    # Lookup key: the service name uppercased and stripped, so the
-    # same service spelled two ways does not create two registries.
+    # Normalized name (uppercased, whitespace collapsed). It is one
+    # component of the series identity, never a lookup key on its
+    # own: the same name spelled two ways is the same component,
+    # but the same name with a different URL or marker is a
+    # different series.
     service_key: str
     url: str
     # Expected content marker. Empty means no marker is required: any
     # page that loads with HTTP 200 is judged on its content alone.
+    # Empty is still an identity of its own — a no-marker probe is
+    # never mixed into a marker-bound series.
     expected_marker: str
+    # Stable identity of this probe series: SHA-256 hex over the
+    # service key, the exact URL, and the exact marker. Status,
+    # summary, and latest views match on this value only.
+    series_id: str
     requester: Address
     requested_at: u256
     status: str
@@ -161,6 +187,15 @@ class UptimeAttestation:
     service_name: str
     service_key: str
     url: str
+    # The marker the probe required (empty = none required). Stored
+    # on the attestation so the record carries its full identity,
+    # not just the endpoint it fetched.
+    expected_marker: str
+    # Series this probe belongs to, copied from its request. Views
+    # select and aggregate by this value, so a conflicting URL or
+    # marker under the same name is a different series and can
+    # neither overwrite nor join this one.
+    series_id: str
     # Agreed verdict: UP / DEGRADED / DOWN.
     verdict: str
     # HTTP status observed by the consensus round.
@@ -362,6 +397,50 @@ def _clean_marker(marker: str) -> str:
 
 def _service_key(service_name: str) -> str:
     return service_name.upper()
+
+
+def _series_id(service_key: str, url: str, expected_marker: str) -> str:
+    """Stable identity of one probe series, as SHA-256 hex.
+
+    The digest covers the normalized service key, the exact URL,
+    and the exact expected marker, domain-tagged and newline
+    separated. The encoding is unambiguous: a cleaned service key
+    has its whitespace collapsed, a cleaned URL contains no
+    whitespace at all, and a marker may not contain newlines, so no
+    field can smuggle a separator and impersonate another triple.
+    The URL and marker are compared exactly — a differently spelled
+    URL (another host, another path, even another letter case) or
+    an absent marker where one was expected is a different series,
+    never a variant of this one. The name is the only normalized
+    component, so spelling the same name two ways still selects
+    the same series when the endpoint and marker match.
+    """
+    digest = hashlib.sha256()
+    digest.update(b"service-uptime-series/v1\n")
+    digest.update(service_key.encode("utf-8"))
+    digest.update(b"\n")
+    digest.update(url.encode("utf-8"))
+    digest.update(b"\n")
+    digest.update(expected_marker.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _resolve_identity(service_name: str, url: str, expected_marker: str) -> dict:
+    """Validate and normalize one series identity — the same
+    cleaning request_check applies, so a reader who supplies the
+    name, URL, and marker a probe was requested with selects
+    exactly that probe's series, and nothing else."""
+    clean_name = _clean_service_name(service_name)
+    clean_url = _clean_url(url)
+    clean_marker = _clean_marker(expected_marker)
+    service_key = _service_key(clean_name)
+    return {
+        "service_name": clean_name,
+        "service_key": service_key,
+        "url": clean_url,
+        "expected_marker": clean_marker,
+        "series_id": _series_id(service_key, clean_url, clean_marker),
+    }
 
 
 def _error_text(exc) -> str:
@@ -575,6 +654,7 @@ def _request_to_dict(req: UptimeRequest) -> dict:
         "service_key": req.service_key,
         "url": req.url,
         "expected_marker": req.expected_marker,
+        "series_id": req.series_id,
         "requester": req.requester.as_hex,
         "requested_at": req.requested_at,
         "status": req.status,
@@ -589,6 +669,8 @@ def _attestation_to_dict(att: UptimeAttestation) -> dict:
         "service_name": att.service_name,
         "service_key": att.service_key,
         "url": att.url,
+        "expected_marker": att.expected_marker,
+        "series_id": att.series_id,
         "verdict": att.verdict,
         "http_status": att.http_status,
         "marker_found": att.marker_found,
@@ -631,11 +713,14 @@ def _agreement_to_dict(agr: SlaAgreement) -> dict:
 class ServiceUptimeAttestation(gl.Contract):
     """Registry of consensus-attested service availability probes.
 
-    Requests are made once per attestation; a service can be requested
+    Requests are made once per attestation; a series can be requested
     again at any time to add a newer probe. Attestations are never
     deleted: an old probe stays readable as history, and
-    get_latest_attestation always returns the newest one for the
-    service.
+    get_latest_attestation returns the newest probe of the selected
+    series — the series identified by service name, URL, and expected
+    marker together, matched on the stored series_id. A probe that
+    reuses the name with a different URL or marker belongs to a
+    different series and is invisible to that selection.
     """
 
     requests: TreeMap[u256, UptimeRequest]
@@ -761,25 +846,33 @@ class ServiceUptimeAttestation(gl.Contract):
         """Request an availability probe for a service. The expected
         marker is optional: pass an empty string when any page that
         loads with HTTP 200 should be judged on its content alone.
-        Returns the new request id. Re-requesting a service is always
-        allowed, even while a fresh attestation exists."""
-        clean_name = _clean_service_name(service_name)
-        clean_url = _clean_url(url)
-        clean_marker = _clean_marker(expected_marker)
+        The name, URL, and marker together fix the probe series:
+        the returned series_id is the stable identity of that
+        endpoint/marker pair under that name, and reusing the name
+        with a different URL or marker starts a different series
+        instead of joining this one. Returns the new request id and
+        its series_id. Re-requesting a series is always allowed,
+        even while a fresh attestation exists."""
+        identity = _resolve_identity(service_name, url, expected_marker)
         self.request_counter = self.request_counter + u256(1)
         request_id = self.request_counter
         self.requests[request_id] = UptimeRequest(
             request_id=request_id,
-            service_name=clean_name,
-            service_key=_service_key(clean_name),
-            url=clean_url,
-            expected_marker=clean_marker,
+            service_name=identity["service_name"],
+            service_key=identity["service_key"],
+            url=identity["url"],
+            expected_marker=identity["expected_marker"],
+            series_id=identity["series_id"],
             requester=gl.message.sender_address,
             requested_at=_now_seconds(),
             status=STATUS_REQUESTED,
         )
         self.request_ids.append(request_id)
-        return {"request_id": request_id, "status": STATUS_REQUESTED}
+        return {
+            "request_id": request_id,
+            "series_id": identity["series_id"],
+            "status": STATUS_REQUESTED,
+        }
 
     @gl.public.write
     def attest_uptime(self, request_id: u256) -> dict:
@@ -799,6 +892,11 @@ class ServiceUptimeAttestation(gl.Contract):
         service_name = request_mem.service_name
         url = request_mem.url
         expected_marker = request_mem.expected_marker
+        # The attestation inherits the request's series identity
+        # exactly as requested: the caller attesting decides neither
+        # the endpoint nor the marker, so a probe can never be
+        # re-pointed into another series at attestation time.
+        series_id = request_mem.series_id
         result = self._attest_with_consensus(service_name, url, expected_marker)
         verified_at = _now_seconds()
         self.attestation_counter = self.attestation_counter + u256(1)
@@ -809,6 +907,8 @@ class ServiceUptimeAttestation(gl.Contract):
             service_name=service_name,
             service_key=request_mem.service_key,
             url=url,
+            expected_marker=expected_marker,
+            series_id=series_id,
             verdict=result["verdict"],
             http_status=u256(int(result["http_status"])),
             marker_found=bool(result["marker_found"]),
@@ -823,6 +923,9 @@ class ServiceUptimeAttestation(gl.Contract):
             "attestation_id": attestation_id,
             "request_id": request_id,
             "service_name": service_name,
+            "url": url,
+            "expected_marker": expected_marker,
+            "series_id": series_id,
             "verdict": result["verdict"],
             "http_status": int(result["http_status"]),
             "valid_until": verified_at + VALIDITY_SECONDS,
@@ -1031,34 +1134,71 @@ class ServiceUptimeAttestation(gl.Contract):
         return _attestation_to_dict(self.attestations[attestation_id])
 
     @gl.public.view
-    def get_latest_attestation(self, service_name: str) -> dict:
-        """The attestation a reader should trust for a service: the
-        newest probe. Raises when the service has none yet.
-        Attestation ids grow with time, so scanning backwards finds
-        the latest attestation for the service."""
-        clean_name = _clean_service_name(service_name)
-        key = _service_key(clean_name)
+    def series_id_for(self, service_name: str, url: str, expected_marker: str) -> dict:
+        """The stable identity a name/URL/marker triple selects.
+
+        Pure derivation, no storage read: the same triple always
+        yields the same series_id, whoever asks, and changing any
+        component — a different URL, a different marker, or dropping
+        the marker — yields a different one. Readers can pin the
+        series_id they trust and compare it against the series_id
+        on every request and attestation."""
+        identity = _resolve_identity(service_name, url, expected_marker)
+        return {
+            "series_id": identity["series_id"],
+            "service_name": identity["service_name"],
+            "service_key": identity["service_key"],
+            "url": identity["url"],
+            "expected_marker": identity["expected_marker"],
+        }
+
+    @gl.public.view
+    def get_latest_attestation(
+        self, service_name: str, url: str, expected_marker: str
+    ) -> dict:
+        """The attestation a reader should trust for the selected
+        series: its newest probe. The identity is required in full —
+        name, URL, and marker — and only a probe stored under that
+        exact series_id can be returned, so a newer probe that
+        reused the name with a conflicting URL or marker is never
+        handed back here. Raises when the selected series has no
+        attestation yet, even if another series under the same name
+        does. Attestation ids grow with time, so scanning backwards
+        finds the latest attestation of the series."""
+        identity = _resolve_identity(service_name, url, expected_marker)
         index = len(self.attestation_ids) - 1
         while index >= 0:
             attestation = self.attestations[self.attestation_ids[index]]
-            if attestation.service_key == key:
+            if attestation.series_id == identity["series_id"]:
                 return _attestation_to_dict(attestation)
             index = index - 1
-        _fail(ERR_EXPECTED, "service " + clean_name + " has no attestation yet")
+        _fail(
+            ERR_EXPECTED,
+            "series " + identity["series_id"] + " has no attestation yet",
+        )
 
     @gl.public.view
-    def service_status(self, service_name: str) -> dict:
-        """Whether the latest probe for a service is still inside its
-        validity window. Never reverts: a service with no attestation
-        is simply not fresh."""
-        clean_name = _clean_service_name(service_name)
-        key = _service_key(clean_name)
+    def service_status(self, service_name: str, url: str, expected_marker: str) -> dict:
+        """Current status of the selected series: the verdict of its
+        newest probe and whether that probe is still inside its
+        validity window. The identity is required in full and matched
+        on series_id, so a conflicting probe under the same name —
+        different URL, different marker, or no marker — cannot
+        overwrite the status reported here. A selected series with
+        no attestation is simply not fresh (empty verdict); only an
+        invalid identity (empty name, non-HTTPS URL, bad marker)
+        reverts."""
+        identity = _resolve_identity(service_name, url, expected_marker)
         index = len(self.attestation_ids) - 1
         while index >= 0:
             latest = self.attestations[self.attestation_ids[index]]
-            if latest.service_key == key:
+            if latest.series_id == identity["series_id"]:
                 return {
-                    "service_name": clean_name,
+                    "series_id": identity["series_id"],
+                    "service_name": identity["service_name"],
+                    "service_key": identity["service_key"],
+                    "url": identity["url"],
+                    "expected_marker": identity["expected_marker"],
                     "verdict": latest.verdict,
                     "fresh": bool(_now_seconds() <= latest.valid_until),
                     "attestation_id": latest.attestation_id,
@@ -1067,7 +1207,11 @@ class ServiceUptimeAttestation(gl.Contract):
                 }
             index = index - 1
         return {
-            "service_name": clean_name,
+            "series_id": identity["series_id"],
+            "service_name": identity["service_name"],
+            "service_key": identity["service_key"],
+            "url": identity["url"],
+            "expected_marker": identity["expected_marker"],
             "verdict": "",
             "fresh": False,
             "attestation_id": u256(0),
@@ -1076,21 +1220,23 @@ class ServiceUptimeAttestation(gl.Contract):
         }
 
     @gl.public.view
-    def uptime_summary(self, service_name: str) -> dict:
-        """Uptime record for a service, derived by deterministic code
-        from its stored probes: how many probes came back UP,
-        DEGRADED, and DOWN, and the uptime percentage. Only UP probes
-        count toward uptime — a DEGRADED probe is not an UP probe, so
-        it never inflates the number. With no probes yet, the counts
-        are zero and the percentage is zero."""
-        clean_name = _clean_service_name(service_name)
-        key = _service_key(clean_name)
+    def uptime_summary(self, service_name: str, url: str, expected_marker: str) -> dict:
+        """Uptime record of the selected series, derived by
+        deterministic code from its stored probes: how many probes
+        came back UP, DEGRADED, and DOWN, and the uptime percentage.
+        Only probes stored under the selected series_id are counted,
+        so a conflicting URL or marker under the same name is never
+        mixed into this summary. Only UP probes count toward uptime
+        — a DEGRADED probe is not an UP probe, so it never inflates
+        the number. With no probes yet, the counts are zero and the
+        percentage is zero."""
+        identity = _resolve_identity(service_name, url, expected_marker)
         up = 0
         degraded = 0
         down = 0
         for attestation_id in self.attestation_ids:
             attestation = self.attestations[attestation_id]
-            if attestation.service_key != key:
+            if attestation.series_id != identity["series_id"]:
                 continue
             if attestation.verdict == VERDICT_UP:
                 up = up + 1
@@ -1104,13 +1250,68 @@ class ServiceUptimeAttestation(gl.Contract):
         else:
             pct = (up * 100) // total
         return {
-            "service_name": clean_name,
+            "series_id": identity["series_id"],
+            "service_name": identity["service_name"],
+            "service_key": identity["service_key"],
+            "url": identity["url"],
+            "expected_marker": identity["expected_marker"],
             "checks": total,
             "up": up,
             "degraded": degraded,
             "down": down,
             "uptime_pct": pct,
         }
+
+    @gl.public.view
+    def list_series(self) -> dict:
+        """Every attested probe series, in first-attested order.
+
+        One entry per series_id: its identity (name, key, URL,
+        marker), its probe counts, and its latest verdict. Series
+        that share a service name but differ in URL or marker appear
+        as separate entries with separate counts — this is the view
+        that shows a conflicting probe landed beside the selected
+        series, not inside it. A requested series with no
+        attestation yet does not appear; series_id_for derives its
+        identity before any probe exists."""
+        series = []
+        for attestation_id in self.attestation_ids:
+            attestation = self.attestations[attestation_id]
+            entry = None
+            for candidate in series:
+                if candidate["series_id"] == attestation.series_id:
+                    entry = candidate
+                    break
+            if entry is None:
+                entry = {
+                    "series_id": attestation.series_id,
+                    "service_name": attestation.service_name,
+                    "service_key": attestation.service_key,
+                    "url": attestation.url,
+                    "expected_marker": attestation.expected_marker,
+                    "checks": 0,
+                    "up": 0,
+                    "degraded": 0,
+                    "down": 0,
+                    "latest_attestation_id": u256(0),
+                    "latest_verdict": "",
+                    "latest_checked_at": u256(0),
+                    "valid_until": u256(0),
+                }
+                series.append(entry)
+            entry["service_name"] = attestation.service_name
+            entry["checks"] = entry["checks"] + 1
+            if attestation.verdict == VERDICT_UP:
+                entry["up"] = entry["up"] + 1
+            elif attestation.verdict == VERDICT_DEGRADED:
+                entry["degraded"] = entry["degraded"] + 1
+            elif attestation.verdict == VERDICT_DOWN:
+                entry["down"] = entry["down"] + 1
+            entry["latest_attestation_id"] = attestation.attestation_id
+            entry["latest_verdict"] = attestation.verdict
+            entry["latest_checked_at"] = attestation.verified_at
+            entry["valid_until"] = attestation.valid_until
+        return {"series": series}
 
     @gl.public.view
     def list_requests(self) -> dict:
@@ -1143,9 +1344,13 @@ class ServiceUptimeAttestation(gl.Contract):
     def stats(self) -> dict:
         fresh = u256(0)
         now = _now_seconds()
+        seen_series = []
         for attestation_id in self.attestation_ids:
-            if self.attestations[attestation_id].valid_until >= now:
+            attestation = self.attestations[attestation_id]
+            if attestation.valid_until >= now:
                 fresh = fresh + u256(1)
+            if attestation.series_id not in seen_series:
+                seen_series.append(attestation.series_id)
         active_agreements = u256(0)
         for agreement_id in self.agreement_ids:
             if self.agreements[agreement_id].status == AGREEMENT_ACTIVE:
@@ -1153,6 +1358,7 @@ class ServiceUptimeAttestation(gl.Contract):
         return {
             "requests": u256(len(self.request_ids)),
             "attestations": u256(len(self.attestation_ids)),
+            "series": u256(len(seen_series)),
             "fresh_attestations": fresh,
             "agreements": u256(len(self.agreement_ids)),
             "active_agreements": active_agreements,

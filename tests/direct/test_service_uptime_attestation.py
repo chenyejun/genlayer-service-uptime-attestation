@@ -395,3 +395,245 @@ def test_list_and_stats(direct_vm, direct_deploy):
 
     direct_vm.warp("2026-11-23T02:00:00Z")
     assert contract.stats()["fresh_attestations"] == 0
+
+
+# -- SLA agreements ------------------------------------------------------
+#
+# Settlement safety, one test per rule: a later independent agreement
+# is not blocked by a prior settlement on identical evidence, stale
+# coverage periods are rejected, and settlement fails closed when
+# the configured primary status source is unavailable.
+
+from datetime import datetime, timezone
+
+URL_PRIMARY = "https://status.example.com/"
+URL_ALTERNATE = "https://mirror.example.net/status"
+SLA_MARKER = "All Systems Operational"
+PAGE_OPERATIONAL = "Example Status - All Systems Operational"
+PAGE_OUTAGE = "Example Status - Major Outage: the service is unavailable"
+ONE_GEN = 10**18
+DAY = 86400
+
+
+def _epoch(iso):
+    return int(datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+
+
+# Fixed clock for every SLA test: agreements are created at NOW,
+# cover the following hour, and settle after it ends.
+NOW = _epoch("2026-12-14T00:00:00Z")
+
+
+def _create_agreement(
+    vm,
+    contract,
+    provider,
+    beneficiary,
+    start=NOW,
+    end=NOW + 3600,
+    payout_gen=2,
+    primary=URL_PRIMARY,
+    alternate=URL_ALTERNATE,
+    marker=SLA_MARKER,
+    value=None,
+):
+    vm.sender = provider
+    vm.value = payout_gen * ONE_GEN if value is None else value
+    try:
+        return contract.create_agreement(
+            SERVICE, primary, alternate, marker, start, end, payout_gen, beneficiary
+        )
+    finally:
+        vm.value = 0
+
+
+def _mock_sources(vm, primary_page=None, alternate_page=None, primary_status=200):
+    vm.clear_mocks()
+    if primary_page is not None:
+        _mock_page(vm, URL_PRIMARY, primary_page, status=primary_status)
+    if alternate_page is not None:
+        _mock_page(vm, URL_ALTERNATE, alternate_page)
+
+
+def test_later_independent_agreement_not_blocked_by_prior_settlement(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    direct_vm.warp("2026-12-14T00:00:00Z")
+
+    # Two independent agreements, same service, same configured
+    # sources, same coverage window, each with its own locked payout.
+    first = _create_agreement(direct_vm, contract, direct_alice, direct_bob)
+    second = _create_agreement(direct_vm, contract, direct_alice, direct_bob)
+    assert first["agreement_id"] == 1
+    assert second["agreement_id"] == 2
+
+    direct_vm.warp("2026-12-14T02:00:00Z")
+    # The primary source reports an outage (marker missing): DOWN,
+    # decided without the model. Both agreements settle on exactly
+    # the same evidence, so both record the identical digest.
+    _mock_sources(direct_vm, primary_page=PAGE_OUTAGE, alternate_page=PAGE_OUTAGE)
+
+    settled_first = contract.settle_agreement(1)
+    assert settled_first["status"] == "PAID"
+    assert settled_first["verdict"] == "DOWN"
+    assert settled_first["evidence_digest"] != ""
+
+    # The prior settlement — and its evidence digest — must not
+    # block this independent agreement's legitimate payout.
+    settled_second = contract.settle_agreement(2)
+    assert settled_second["status"] == "PAID"
+    assert settled_second["verdict"] == "DOWN"
+    assert settled_second["evidence_digest"] == settled_first["evidence_digest"]
+
+    for agreement_id in (1, 2):
+        agreement = contract.get_agreement(agreement_id)
+        assert agreement["status"] == "PAID"
+        assert agreement["locked"] == 0
+        assert agreement["primary_loaded"] is True
+        assert agreement["beneficiary"] == to_hex(direct_bob)
+    assert contract.stats()["total_paid"] == 4 * ONE_GEN
+    assert contract.stats()["active_agreements"] == 0
+
+    # Each agreement still settles at most once, on its own status.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        contract.settle_agreement(1)
+
+
+def test_stale_coverage_periods_are_rejected(direct_vm, direct_deploy, direct_alice, direct_bob):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    direct_vm.warp("2026-12-14T00:00:00Z")
+
+    # An arbitrarily old period: covered and ended two months ago.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        _create_agreement(
+            direct_vm, contract, direct_alice, direct_bob,
+            start=NOW - 60 * DAY, end=NOW - 59 * DAY,
+        )
+    # Backdated past the one-day grace, even though it ends ahead.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        _create_agreement(
+            direct_vm, contract, direct_alice, direct_bob,
+            start=NOW - 2 * DAY, end=NOW + DAY,
+        )
+    # Longer than the 31-day maximum window.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        _create_agreement(
+            direct_vm, contract, direct_alice, direct_bob,
+            start=NOW, end=NOW + 32 * DAY,
+        )
+    # Starting more than 31 days ahead.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        _create_agreement(
+            direct_vm, contract, direct_alice, direct_bob,
+            start=NOW + 32 * DAY, end=NOW + 33 * DAY,
+        )
+    assert contract.stats()["agreements"] == 0
+
+    # A current window is accepted, but settlement before it ends
+    # is rejected, and settlement after the 7-day validity window
+    # is rejected as stale — the period can no longer be attested
+    # for payment, only expired back to the provider.
+    _create_agreement(direct_vm, contract, direct_alice, direct_bob)
+    with direct_vm.expect_revert("[EXPECTED]"):
+        contract.settle_agreement(1)
+
+    direct_vm.warp("2026-12-22T02:00:00Z")  # coverage end + 7 days + 1 hour
+    _mock_sources(direct_vm, primary_page=PAGE_OUTAGE, alternate_page=PAGE_OUTAGE)
+    with direct_vm.expect_revert("[EXPECTED]"):
+        contract.settle_agreement(1)
+    agreement = contract.get_agreement(1)
+    assert agreement["status"] == "ACTIVE"
+    assert agreement["locked"] == 2 * ONE_GEN
+    assert agreement["evidence_digest"] == ""
+
+    expired = contract.expire_agreement(1)
+    assert expired["status"] == "EXPIRED"
+    assert expired["refunded"] == 2 * ONE_GEN
+    assert contract.get_agreement(1)["locked"] == 0
+    assert contract.stats()["total_paid"] == 0
+
+
+def test_settlement_fails_closed_when_primary_source_unavailable(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    direct_vm.warp("2026-12-14T00:00:00Z")
+    _create_agreement(direct_vm, contract, direct_alice, direct_bob)
+    direct_vm.warp("2026-12-14T02:00:00Z")
+
+    # The alternate source loads and reports an outage, but the
+    # configured primary source cannot be fetched at all. The
+    # alternate alone must not trigger payment.
+    _mock_sources(direct_vm, primary_page=None, alternate_page=PAGE_OUTAGE)
+    with direct_vm.expect_revert("[TRANSIENT]"):
+        contract.settle_agreement(1)
+    agreement = contract.get_agreement(1)
+    assert agreement["status"] == "ACTIVE"
+    assert agreement["locked"] == 2 * ONE_GEN
+    assert agreement["evidence_digest"] == ""
+    assert contract.stats()["total_paid"] == 0
+
+    # A primary source answering 4xx fails closed the same way.
+    _mock_sources(
+        direct_vm, primary_page="", alternate_page=PAGE_OUTAGE, primary_status=404
+    )
+    with direct_vm.expect_revert("[EXTERNAL]"):
+        contract.settle_agreement(1)
+    assert contract.get_agreement(1)["status"] == "ACTIVE"
+    assert contract.stats()["total_paid"] == 0
+
+    # Failing closed is not a permanent block: once the primary
+    # source is back and reports the outage, the same agreement
+    # settles and pays.
+    _mock_sources(direct_vm, primary_page=PAGE_OUTAGE, alternate_page=PAGE_OUTAGE)
+    settled = contract.settle_agreement(1)
+    assert settled["status"] == "PAID"
+    assert settled["primary_loaded"] is True
+    assert contract.stats()["total_paid"] == 2 * ONE_GEN
+
+    # The validator re-reads the same configured sources and agrees.
+    assert direct_vm.run_validator() is True
+
+
+def test_agreement_up_settles_no_payout(direct_vm, direct_deploy, direct_alice, direct_bob):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    direct_vm.warp("2026-12-14T00:00:00Z")
+    _create_agreement(direct_vm, contract, direct_alice, direct_bob)
+    direct_vm.warp("2026-12-14T02:00:00Z")
+
+    _mock_sources(direct_vm, primary_page=PAGE_OPERATIONAL, alternate_page=PAGE_OPERATIONAL)
+    _mock_llm(direct_vm, _classify_answer("operational"))
+    settled = contract.settle_agreement(1)
+
+    assert settled["status"] == "NO_PAYOUT"
+    assert settled["verdict"] == "UP"
+    agreement = contract.get_agreement(1)
+    assert agreement["locked"] == 0
+    assert agreement["provider"] == to_hex(direct_alice)
+    assert contract.stats()["total_paid"] == 0
+    assert len(contract.list_agreements()["agreements"]) == 1
+
+
+def test_create_agreement_rejects_bad_inputs(direct_vm, direct_deploy, direct_alice, direct_bob):
+    contract = direct_deploy("contracts/ServiceUptimeAttestation.py")
+    direct_vm.warp("2026-12-14T00:00:00Z")
+
+    # Locked value must equal the payout exactly.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        _create_agreement(direct_vm, contract, direct_alice, direct_bob, value=ONE_GEN)
+    # Zero payout.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        _create_agreement(direct_vm, contract, direct_alice, direct_bob, payout_gen=0)
+    # The alternate source cannot be the primary source restated.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        _create_agreement(
+            direct_vm, contract, direct_alice, direct_bob, alternate=URL_PRIMARY
+        )
+    # Non-HTTPS primary source.
+    with direct_vm.expect_revert("[EXPECTED]"):
+        _create_agreement(
+            direct_vm, contract, direct_alice, direct_bob,
+            primary="http://status.example.com/",
+        )
+    assert contract.stats()["agreements"] == 0

@@ -40,8 +40,37 @@ derived by deterministic code from the stored probes: it counts how
 many probes for a service came back UP, DEGRADED, and DOWN, and the
 uptime percentage counts only UP probes against the total, so a
 degraded probe never inflates the number.
+
+On top of the registry sits an SLA agreement layer. A provider locks
+a payout against one service, one coverage window, and one configured
+primary status source (plus an optional alternate source for
+corroboration). After the coverage window ends — and only within a
+short settlement validity window after it — anyone can settle the
+agreement: consensus reads the configured primary source, and a
+DEGRADED or DOWN verdict pays the beneficiary while UP refunds the
+provider. Three payout-safety rules shape settlement:
+
+- The evidence digest is recorded per agreement, never as a global
+  used-digest registry. Two independent agreements that happen to
+  settle on identical evidence (the same status page, read twice)
+  both settle; one agreement's payout can never block another's.
+  Each agreement settles at most once, guarded by its own status.
+- The coverage window is validated against the current date at
+  creation and again at settlement. A window cannot be backdated
+  beyond a one-day grace, cannot run longer than 31 days, cannot
+  start more than 31 days ahead, and settlement closes 7 days after
+  the window ends — stale or arbitrarily old periods are rejected,
+  and an unsettled agreement past its settlement window can only be
+  expired back to the provider.
+- Settlement requires the configured primary status source. The
+  caller supplies no URL at settlement time, and the alternate
+  source alone can never trigger payment: if the primary source
+  cannot be fetched, or answers 4xx, the round fails closed, the
+  agreement stays ACTIVE, and no money moves. The alternate source
+  is fetched only as corroborating evidence for the digest.
 """
 
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -72,8 +101,31 @@ MAX_PAGE_CHARS = 6000
 # An attestation is fresh for one hour after verification.
 VALIDITY_SECONDS = u256(3600)
 
+ONE_GEN = u256(10**18)
+
+# Largest whole-GEN payout that still fits in u256 atto GEN.
+MAX_PAYOUT_GEN = (2**256 - 1) // 10**18
+
+SECONDS_PER_DAY = u256(86400)
+# Coverage-window validity, always judged against the current date:
+# a window runs at most 31 days, starts at most 31 days ahead, and
+# may be backdated by at most one day (clock and timezone slack at
+# creation, not a licence to insure a period whose outcome is
+# already known). Settlement opens when the window ends and closes
+# 7 days later; after that the period is stale and can no longer be
+# attested for payment.
+MAX_COVERAGE_SECONDS = u256(31 * 86400)
+MAX_COVERAGE_LEAD_SECONDS = u256(31 * 86400)
+COVERAGE_BACKDATE_GRACE_SECONDS = u256(86400)
+SETTLEMENT_VALIDITY_SECONDS = u256(7 * 86400)
+
 STATUS_REQUESTED = "REQUESTED"
 STATUS_ATTESTED = "ATTESTED"
+
+AGREEMENT_ACTIVE = "ACTIVE"
+AGREEMENT_PAID = "PAID"
+AGREEMENT_NO_PAYOUT = "NO_PAYOUT"
+AGREEMENT_EXPIRED = "EXPIRED"
 
 VERDICT_UP = "UP"
 VERDICT_DEGRADED = "DEGRADED"
@@ -121,6 +173,44 @@ class UptimeAttestation:
     valid_until: u256
 
 
+@allow_storage
+@dataclass
+class SlaAgreement:
+    agreement_id: u256
+    # The provider locks the payout; the beneficiary is paid on a
+    # DEGRADED or DOWN settlement verdict.
+    provider: Address
+    beneficiary: Address
+    service_name: str
+    service_key: str
+    # The configured primary status source. Settlement reads this
+    # URL and no other as its deciding evidence; the caller cannot
+    # substitute a source at settlement time.
+    primary_status_url: str
+    # Optional corroborating source. Empty means none configured.
+    # It is recorded in the evidence digest but can never settle an
+    # agreement on its own.
+    alternate_status_url: str
+    expected_marker: str
+    coverage_start: u256
+    coverage_end: u256
+    payout_amount: u256
+    locked: u256
+    status: str
+    # Settlement record. evidence_digest is this agreement's own
+    # record of the evidence it settled on; it is deliberately not
+    # checked against any other agreement's digest.
+    verdict: str
+    http_status: u256
+    marker_found: bool
+    primary_loaded: bool
+    alternate_loaded: bool
+    evidence_digest: str
+    created_at: u256
+    settled_at: u256
+    settled_by: Address
+
+
 def _fail(prefix: str, detail: str) -> None:
     raise gl.vm.UserError(prefix + " " + detail)
 
@@ -148,6 +238,69 @@ def _as_u256(value, label: str) -> u256:
         return u256(int(value))
     except (TypeError, ValueError):
         raise gl.vm.UserError("[EXPECTED] " + label + " must be a whole number")
+
+
+def _as_address(value, label: str) -> Address:
+    """Coerce one address argument to a real Address object.
+
+    Same class of problem as _as_u256: Studio's write form does not
+    send an Address-typed argument through the native calldata address
+    encoding, so the hex string typed into the form arrives in the
+    method as a plain int, not an Address. The zero-address check does
+    not catch that (an int never equals an Address), and the first
+    storage write of the value then crashes in AddrDesc.set with
+    AttributeError: 'int' object has no attribute 'as_bytes'.
+
+    An int is read as the standard big-endian hex-to-int value (the
+    same number Python's int("0x...", 16) and JS BigInt produce), so
+    int.to_bytes(20, "big") restores the address bytes. Note the SDK's
+    Address.as_int is little-endian and is NOT used here: it is an
+    internal quirk, while every wire convention (hex strings, the ABI
+    codec, EVM uint160) is big-endian.
+
+    A value that is not an address at all (wrong length, negative int,
+    int past 2**160, garbage string) fails here as a clean [EXPECTED]
+    revert instead of a bare exception escaping the contract. bool is
+    rejected explicitly: it is an int subclass, and True/False must
+    never silently become addresses 1 and 0.
+    """
+    if isinstance(value, Address):
+        return value
+    if isinstance(value, bool):
+        raise gl.vm.UserError("[EXPECTED] " + label + " is not a valid address")
+    if isinstance(value, int):
+        if value < 0 or value >= (1 << (Address.SIZE * 8)):
+            raise gl.vm.UserError("[EXPECTED] " + label + " is not a valid address")
+        return Address(value.to_bytes(Address.SIZE, "big"))
+    try:
+        return Address(value)
+    except Exception:
+        raise gl.vm.UserError("[EXPECTED] " + label + " is not a valid address")
+
+
+def _validate_coverage_window(coverage_start: u256, coverage_end: u256, now: u256) -> None:
+    """Validate a coverage window against the current date.
+
+    The window must be a real, bounded, current period: it ends
+    after it starts, runs at most 31 days, starts no more than 31
+    days ahead, and is backdated by at most one day. Anything older
+    is a stale period whose outcome is already knowable, and
+    attesting it for payment is exactly what this rejects.
+    """
+    if coverage_end <= coverage_start:
+        _fail(ERR_EXPECTED, "coverage end must be after coverage start")
+    if coverage_end - coverage_start > MAX_COVERAGE_SECONDS:
+        _fail(ERR_EXPECTED, "coverage window must be 31 days or shorter")
+    if coverage_start + COVERAGE_BACKDATE_GRACE_SECONDS < now:
+        _fail(
+            ERR_EXPECTED,
+            "coverage window is stale: it started more than one day ago",
+        )
+    if coverage_start > now + MAX_COVERAGE_LEAD_SECONDS:
+        _fail(
+            ERR_EXPECTED,
+            "coverage window starts more than 31 days ahead",
+        )
 
 
 def _clean_service_name(service_name: str) -> str:
@@ -287,15 +440,29 @@ def _classify_page(page_text: str, url: str) -> str:
 # storage, and is shared by leader and validators, so both sides run
 # the same code).
 # --------------------------------------------------------------------------
-def _judge(service_name: str, url: str, expected_marker: str) -> dict:
-    """Probe the service URL once, and return the judgement: the
-    verdict, the HTTP status, and whether the marker was found.
-    Raises a prefixed gl.vm.UserError on failure."""
+def _fetch(url: str):
+    """Fetch one URL once. Returns (http_status, page_text). A fetch
+    that raises is [TRANSIENT]: no answer at all is not evidence
+    about the service, in either direction."""
     try:
         resp = gl.nondet.web.get(url)
     except Exception:
         _fail(ERR_TRANSIENT, "could not fetch service URL " + url)
-    status = resp.status
+    raw = resp.body
+    if raw is None:
+        text = ""
+    elif isinstance(raw, bytes):
+        text = raw.decode("utf-8", "ignore")
+    else:
+        text = str(raw)
+    return resp.status, text
+
+
+def _verdict_from_fetch(url: str, expected_marker: str, status: int, text: str) -> dict:
+    """Derive the verdict from one fetched page. A 4xx is a bad
+    probe URL and fails the round; a 5xx or a missing marker is
+    DOWN by deterministic code; only a page that loads with the
+    marker present goes to the model."""
     if 400 <= status < 500:
         # A 4xx means the probe URL itself is wrong — a missing page, a
         # bad path, a rejected request. Nothing about the service can
@@ -313,13 +480,6 @@ def _judge(service_name: str, url: str, expected_marker: str) -> dict:
             "marker_found": False,
             "marker_required": marker_required,
         }
-    raw = resp.body
-    if raw is None:
-        text = ""
-    elif isinstance(raw, bytes):
-        text = raw.decode("utf-8", "ignore")
-    else:
-        text = str(raw)
     marker_found = True
     if marker_required and expected_marker not in text:
         # The page loads but no longer serves the content the service
@@ -344,6 +504,68 @@ def _judge(service_name: str, url: str, expected_marker: str) -> dict:
         "marker_found": marker_found,
         "marker_required": marker_required,
     }
+
+
+def _judge(service_name: str, url: str, expected_marker: str) -> dict:
+    """Probe the service URL once, and return the judgement: the
+    verdict, the HTTP status, and whether the marker was found.
+    Raises a prefixed gl.vm.UserError on failure."""
+    status, text = _fetch(url)
+    return _verdict_from_fetch(url, expected_marker, status, text)
+
+
+def _evidence_digest(parts) -> str:
+    """SHA-256 over the evidence a settlement read, hex encoded.
+    Recorded on the agreement that settled on it — an audit record
+    for that agreement, never a global uniqueness key."""
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(str(part).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _judge_sla(primary_status_url: str, alternate_status_url: str, expected_marker: str) -> dict:
+    """Judge one SLA settlement from its configured sources.
+
+    The primary status source decides, and it must load: a primary
+    fetch failure is [TRANSIENT] and a primary 4xx is [EXTERNAL],
+    so the round fails closed and the agreement stays ACTIVE for a
+    later retry. The alternate source is fetched afterwards, only
+    as corroborating evidence for the digest; whether it loads,
+    fails, or reports an outage never changes the verdict, and it
+    can never settle an agreement while the primary is unavailable.
+    """
+    primary_status, primary_text = _fetch(primary_status_url)
+    result = _verdict_from_fetch(
+        primary_status_url, expected_marker, primary_status, primary_text
+    )
+    alternate_loaded = False
+    alternate_status = 0
+    alternate_text = ""
+    if alternate_status_url != "":
+        try:
+            alternate_status, alternate_text = _fetch(alternate_status_url)
+            alternate_loaded = True
+        except gl.vm.UserError:
+            # Corroboration is optional evidence. Its absence is
+            # recorded, not fatal — and never a substitute for the
+            # primary source above.
+            alternate_loaded = False
+    result["primary_loaded"] = True
+    result["alternate_loaded"] = alternate_loaded
+    result["evidence_digest"] = _evidence_digest(
+        [
+            primary_status_url,
+            primary_status,
+            primary_text,
+            alternate_status_url,
+            alternate_status,
+            alternate_text,
+            result["verdict"],
+        ]
+    )
+    return result
 
 
 def _request_to_dict(req: UptimeRequest) -> dict:
@@ -377,6 +599,35 @@ def _attestation_to_dict(att: UptimeAttestation) -> dict:
     }
 
 
+def _agreement_to_dict(agr: SlaAgreement) -> dict:
+    return {
+        "agreement_id": agr.agreement_id,
+        "provider": agr.provider.as_hex,
+        "beneficiary": agr.beneficiary.as_hex,
+        "service_name": agr.service_name,
+        "service_key": agr.service_key,
+        "primary_status_url": agr.primary_status_url,
+        "alternate_status_url": agr.alternate_status_url,
+        "expected_marker": agr.expected_marker,
+        "coverage_start": agr.coverage_start,
+        "coverage_end": agr.coverage_end,
+        "settlement_deadline": agr.coverage_end + SETTLEMENT_VALIDITY_SECONDS,
+        "payout_amount": agr.payout_amount,
+        "locked": agr.locked,
+        "status": agr.status,
+        "verdict": agr.verdict,
+        "http_status": agr.http_status,
+        "marker_found": agr.marker_found,
+        "primary_loaded": agr.primary_loaded,
+        "alternate_loaded": agr.alternate_loaded,
+        "evidence_digest": agr.evidence_digest,
+        "created_at": agr.created_at,
+        "settled_at": agr.settled_at,
+        "settled_by": agr.settled_by.as_hex,
+        "found": True,
+    }
+
+
 class ServiceUptimeAttestation(gl.Contract):
     """Registry of consensus-attested service availability probes.
 
@@ -389,14 +640,20 @@ class ServiceUptimeAttestation(gl.Contract):
 
     requests: TreeMap[u256, UptimeRequest]
     attestations: TreeMap[u256, UptimeAttestation]
+    agreements: TreeMap[u256, SlaAgreement]
     request_ids: DynArray[u256]
     attestation_ids: DynArray[u256]
+    agreement_ids: DynArray[u256]
     request_counter: u256
     attestation_counter: u256
+    agreement_counter: u256
+    total_paid: u256
 
     def __init__(self):
         self.request_counter = u256(0)
         self.attestation_counter = u256(0)
+        self.agreement_counter = u256(0)
+        self.total_paid = u256(0)
 
     # -- consensus ------------------------------------------------------
     # One round with gl.vm.run_nondet_unsafe. The leader and each
@@ -423,6 +680,60 @@ class ServiceUptimeAttestation(gl.Contract):
                 return False
             leader = leaders_res.calldata
             if not isinstance(leader, dict):
+                return False
+            leader_verdict = leader.get("verdict")
+            if leader_verdict not in (VERDICT_UP, VERDICT_DEGRADED, VERDICT_DOWN):
+                return False
+            leader_status = leader.get("http_status")
+            if (
+                not isinstance(leader_status, int)
+                or isinstance(leader_status, bool)
+                or leader_status <= 0
+            ):
+                return False
+            if mine["verdict"] != leader_verdict:
+                return False
+            if int(mine["http_status"]) != int(leader_status):
+                return False
+            if bool(mine["marker_found"]) != bool(leader.get("marker_found")):
+                return False
+            return True
+
+        return gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
+
+    def _settle_with_consensus(
+        self, primary_status_url: str, alternate_status_url: str, expected_marker: str
+    ) -> dict:
+        """One settlement round over _judge_sla. The validator
+        re-reads the same configured sources and must agree on the
+        verdict, the primary HTTP status, the marker result, and
+        that the primary source loaded. The evidence digest is not
+        part of agreement: page bodies can carry timestamps, and
+        the digest is an audit record for this agreement, not a
+        value two reads must reproduce byte for byte. A leader
+        whose primary source failed fails closed — the validator
+        agrees only with the same failure class, and nothing is
+        stored either way."""
+
+        def leader_fn() -> dict:
+            return _judge_sla(primary_status_url, alternate_status_url, expected_marker)
+
+        def validator_fn(leaders_res) -> bool:
+            if not isinstance(leaders_res, gl.vm.Return):
+                return _leader_error_is_agreeable(
+                    leaders_res,
+                    lambda: _judge_sla(
+                        primary_status_url, alternate_status_url, expected_marker
+                    ),
+                )
+            try:
+                mine = _judge_sla(primary_status_url, alternate_status_url, expected_marker)
+            except Exception:
+                return False
+            leader = leaders_res.calldata
+            if not isinstance(leader, dict):
+                return False
+            if leader.get("primary_loaded") is not True:
                 return False
             leader_verdict = leader.get("verdict")
             if leader_verdict not in (VERDICT_UP, VERDICT_DEGRADED, VERDICT_DOWN):
@@ -517,6 +828,192 @@ class ServiceUptimeAttestation(gl.Contract):
             "valid_until": verified_at + VALIDITY_SECONDS,
             "status": STATUS_ATTESTED,
         }
+
+    @gl.public.write.payable
+    def create_agreement(
+        self,
+        service_name: str,
+        primary_status_url: str,
+        alternate_status_url: str,
+        expected_marker: str,
+        coverage_start: u256,
+        coverage_end: u256,
+        payout_gen: u256,
+        beneficiary: Address,
+    ) -> dict:
+        """Create an SLA agreement and lock its payout in the contract.
+
+        The caller is the provider. The primary status source is
+        configured here, once: settlement reads exactly this URL as
+        its deciding evidence, and no caller can substitute another
+        source later. The alternate source is optional (empty string
+        for none) and corroborates only. The coverage window is
+        validated against the current date — at most 31 days, at
+        most 31 days ahead, backdated by at most one day — so a
+        stale period whose outcome is already known cannot be
+        covered. The payout is in whole GEN and the attached value
+        must equal it exactly. Returns the new agreement id."""
+        coverage_start = _as_u256(coverage_start, "coverage start")
+        coverage_end = _as_u256(coverage_end, "coverage end")
+        payout_gen = _as_u256(payout_gen, "payout")
+        beneficiary = _as_address(beneficiary, "beneficiary")
+        if beneficiary == Address(bytes(20)):
+            _fail(ERR_EXPECTED, "beneficiary must not be the zero address")
+        clean_name = _clean_service_name(service_name)
+        clean_primary = _clean_url(primary_status_url)
+        clean_alternate = ""
+        if str(alternate_status_url).strip() != "":
+            clean_alternate = _clean_url(alternate_status_url)
+            if clean_alternate == clean_primary:
+                _fail(
+                    ERR_EXPECTED,
+                    "alternate status source must differ from the primary source",
+                )
+        clean_marker = _clean_marker(expected_marker)
+        now = _now_seconds()
+        _validate_coverage_window(coverage_start, coverage_end, now)
+        if payout_gen == u256(0):
+            _fail(ERR_EXPECTED, "payout must be greater than zero")
+        if payout_gen > MAX_PAYOUT_GEN:
+            _fail(ERR_EXPECTED, "payout is too large")
+        payout_amount = payout_gen * ONE_GEN
+        if payout_amount != gl.message.value:
+            _fail(ERR_EXPECTED, "locked value must equal the payout amount")
+        self.agreement_counter = self.agreement_counter + u256(1)
+        agreement_id = self.agreement_counter
+        self.agreements[agreement_id] = SlaAgreement(
+            agreement_id=agreement_id,
+            provider=gl.message.sender_address,
+            beneficiary=beneficiary,
+            service_name=clean_name,
+            service_key=_service_key(clean_name),
+            primary_status_url=clean_primary,
+            alternate_status_url=clean_alternate,
+            expected_marker=clean_marker,
+            coverage_start=coverage_start,
+            coverage_end=coverage_end,
+            payout_amount=payout_amount,
+            locked=payout_amount,
+            status=AGREEMENT_ACTIVE,
+            verdict="",
+            http_status=u256(0),
+            marker_found=False,
+            primary_loaded=False,
+            alternate_loaded=False,
+            evidence_digest="",
+            created_at=now,
+            settled_at=u256(0),
+            settled_by=Address(bytes(20)),
+        )
+        self.agreement_ids.append(agreement_id)
+        return {
+            "agreement_id": agreement_id,
+            "status": AGREEMENT_ACTIVE,
+            "payout_amount": payout_amount,
+            "locked": payout_amount,
+            "settlement_deadline": coverage_end + SETTLEMENT_VALIDITY_SECONDS,
+        }
+
+    @gl.public.write
+    def settle_agreement(self, agreement_id: u256) -> dict:
+        """Settle an SLA agreement from its configured primary source.
+
+        Anyone may call this: the caller supplies no URL and decides
+        nothing, consensus does. Settlement opens when the coverage
+        window ends and closes 7 days later; outside that validity
+        window the period is stale and settlement is rejected. The
+        primary status source must load — if it cannot be fetched
+        or answers 4xx, the round fails closed, the agreement stays
+        ACTIVE, and no money moves, whatever the alternate source
+        says. A DEGRADED or DOWN verdict pays the beneficiary; UP
+        refunds the provider. The evidence digest is recorded on
+        this agreement only: another agreement settling later on
+        the identical evidence is a separate agreement with its own
+        locked payout, and is never blocked by this one."""
+        agreement_id = _as_u256(agreement_id, "agreement id")
+        if agreement_id not in self.agreements:
+            _fail(ERR_EXPECTED, "unknown agreement " + str(agreement_id))
+        agreement = self.agreements[agreement_id]
+        if agreement.status != AGREEMENT_ACTIVE:
+            _fail(
+                ERR_EXPECTED,
+                "agreement " + str(agreement_id) + " is already " + agreement.status,
+            )
+        now = _now_seconds()
+        if now < agreement.coverage_end:
+            _fail(ERR_EXPECTED, "coverage window has not ended yet")
+        if now > agreement.coverage_end + SETTLEMENT_VALIDITY_SECONDS:
+            _fail(
+                ERR_EXPECTED,
+                "coverage window is stale: settlement closed 7 days after it ended",
+            )
+        # Storage cannot be read inside a nondet block: copy first,
+        # then hand the consensus round plain in-memory values.
+        agreement_mem = gl.storage.copy_to_memory(agreement)
+        result = self._settle_with_consensus(
+            agreement_mem.primary_status_url,
+            agreement_mem.alternate_status_url,
+            agreement_mem.expected_marker,
+        )
+        if result.get("primary_loaded") is not True:
+            # Defence in depth: _judge_sla already fails closed
+            # without the primary source, and the validator rejects
+            # a leader result that does not record it loaded. If a
+            # result ever arrives here without it, settle nothing.
+            _fail(ERR_TRANSIENT, "primary status source unavailable")
+        verdict = result["verdict"]
+        agreement.verdict = verdict
+        agreement.http_status = u256(int(result["http_status"]))
+        agreement.marker_found = bool(result["marker_found"])
+        agreement.primary_loaded = True
+        agreement.alternate_loaded = bool(result.get("alternate_loaded"))
+        agreement.evidence_digest = str(result.get("evidence_digest", ""))
+        agreement.settled_at = now
+        agreement.settled_by = gl.message.sender_address
+        payout_amount = agreement_mem.payout_amount
+        agreement.locked = u256(0)
+        if verdict == VERDICT_UP:
+            agreement.status = AGREEMENT_NO_PAYOUT
+            self.agreements[agreement_id] = agreement
+            gl.get_contract_at(agreement_mem.provider).emit_transfer(value=payout_amount)
+        else:
+            agreement.status = AGREEMENT_PAID
+            self.agreements[agreement_id] = agreement
+            self.total_paid = self.total_paid + payout_amount
+            gl.get_contract_at(agreement_mem.beneficiary).emit_transfer(value=payout_amount)
+        return {
+            "agreement_id": agreement_id,
+            "status": agreement.status,
+            "verdict": verdict,
+            "http_status": int(result["http_status"]),
+            "primary_loaded": True,
+            "alternate_loaded": agreement.alternate_loaded,
+            "evidence_digest": agreement.evidence_digest,
+            "payout_amount": payout_amount,
+        }
+
+    @gl.public.write
+    def expire_agreement(self, agreement_id: u256) -> dict:
+        """Expire an unsettled agreement past its settlement window
+        and refund the locked payout to the provider. Anyone may
+        call this once settlement has closed (coverage end + 7
+        days); before that, the agreement can still settle, so
+        expiry is rejected. A settled agreement cannot expire."""
+        agreement_id = _as_u256(agreement_id, "agreement id")
+        if agreement_id not in self.agreements:
+            _fail(ERR_EXPECTED, "unknown agreement " + str(agreement_id))
+        agreement = self.agreements[agreement_id]
+        if agreement.status != AGREEMENT_ACTIVE:
+            _fail(ERR_EXPECTED, "agreement cannot expire in its current status")
+        if _now_seconds() <= agreement.coverage_end + SETTLEMENT_VALIDITY_SECONDS:
+            _fail(ERR_EXPECTED, "agreement cannot expire yet")
+        refund = agreement.locked
+        agreement.locked = u256(0)
+        agreement.status = AGREEMENT_EXPIRED
+        self.agreements[agreement_id] = agreement
+        if refund > u256(0):
+            gl.get_contract_at(agreement.provider).emit_transfer(value=refund)
+        return {"agreement_id": agreement_id, "status": AGREEMENT_EXPIRED, "refunded": refund}
 
     # -- public views ---------------------------------------------------
     @gl.public.view
@@ -628,14 +1125,36 @@ class ServiceUptimeAttestation(gl.Contract):
         }
 
     @gl.public.view
+    def get_agreement(self, agreement_id: u256) -> dict:
+        agreement_id = _as_u256(agreement_id, "agreement id")
+        if agreement_id not in self.agreements:
+            _fail(ERR_EXPECTED, "unknown agreement " + str(agreement_id))
+        return _agreement_to_dict(self.agreements[agreement_id])
+
+    @gl.public.view
+    def list_agreements(self) -> dict:
+        return {
+            "agreements": [
+                _agreement_to_dict(self.agreements[aid]) for aid in self.agreement_ids
+            ]
+        }
+
+    @gl.public.view
     def stats(self) -> dict:
         fresh = u256(0)
         now = _now_seconds()
         for attestation_id in self.attestation_ids:
             if self.attestations[attestation_id].valid_until >= now:
                 fresh = fresh + u256(1)
+        active_agreements = u256(0)
+        for agreement_id in self.agreement_ids:
+            if self.agreements[agreement_id].status == AGREEMENT_ACTIVE:
+                active_agreements = active_agreements + u256(1)
         return {
             "requests": u256(len(self.request_ids)),
             "attestations": u256(len(self.attestation_ids)),
             "fresh_attestations": fresh,
+            "agreements": u256(len(self.agreement_ids)),
+            "active_agreements": active_agreements,
+            "total_paid": self.total_paid,
         }

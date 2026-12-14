@@ -44,6 +44,31 @@ incident is caught even though it answers 200.
 - Views: `get_request`, `get_attestation`,
   `get_latest_attestation`, `service_status` (never reverts),
   `uptime_summary`, `list_requests`, `list_attestations`, `stats`.
+- `create_agreement` (payable) — a provider locks a whole-GEN payout
+  against one service, one coverage window, and one configured
+  primary status source (plus an optional alternate source and
+  marker). The window is validated against the current date: at
+  most 31 days long, starting at most 31 days ahead, backdated by
+  at most one day. Stale periods are rejected at creation.
+- `settle_agreement` — after the coverage window ends, and only
+  within 7 days after it ends, anyone settles the agreement from
+  its configured primary source. `DEGRADED` or `DOWN` pays the
+  beneficiary; `UP` refunds the provider. If the primary source
+  cannot be fetched or answers 4xx, settlement fails closed: the
+  agreement stays `ACTIVE`, no money moves, and the alternate
+  source alone can never trigger payment.
+- `expire_agreement` — once the 7-day settlement window has closed,
+  anyone expires an unsettled agreement and the locked payout
+  returns to the provider.
+- Views: `get_agreement`, `list_agreements`; `stats` also reports
+  agreement counts and `total_paid`.
+
+The evidence digest recorded at settlement is per agreement, never
+a global used-digest registry: two independent agreements that
+settle on identical evidence (the same status page read twice) both
+settle, each against its own locked payout. One agreement's payout
+cannot block another's; each agreement settles at most once,
+guarded by its own status.
 
 Probes are point-in-time records: after one hour
 (`VALIDITY_SECONDS = 3600`) an attestation is still readable as
@@ -59,8 +84,10 @@ degraded probe never inflates the number.
 | --- | --- | --- |
 | `requests` | `TreeMap[u256, UptimeRequest]` | Requests by id |
 | `attestations` | `TreeMap[u256, UptimeAttestation]` | Attestations by id |
-| `request_ids` / `attestation_ids` | `DynArray[u256]` | Insertion order for listing and for scanning back to the latest attestation of a service |
-| `request_counter` / `attestation_counter` | `u256` | Monotonic ids |
+| `agreements` | `TreeMap[u256, SlaAgreement]` | SLA agreements by id |
+| `request_ids` / `attestation_ids` / `agreement_ids` | `DynArray[u256]` | Insertion order for listing and for scanning back to the latest attestation of a service |
+| `request_counter` / `attestation_counter` / `agreement_counter` | `u256` | Monotonic ids |
+| `total_paid` | `u256` | Cumulative SLA payouts, in atto GEN |
 
 `UptimeRequest` stores the service name and key (uppercased name),
 the URL, the expected marker, the requester, the request time, and
@@ -68,6 +95,13 @@ the status (`REQUESTED` / `ATTESTED`). `UptimeAttestation` stores the
 request id, the service name and key, the URL, the agreed verdict,
 the HTTP status, whether the marker was found, the verification time,
 and `valid_until`.
+
+`SlaAgreement` stores the provider, the beneficiary, the service,
+the configured primary and alternate status sources, the marker,
+the coverage window, the locked payout, the status (`ACTIVE` /
+`PAID` / `NO_PAYOUT` / `EXPIRED`), and the settlement record:
+verdict, primary HTTP status, whether each source loaded, and the
+evidence digest for that agreement.
 
 Two rules shape the design. First, a request is attested once: after
 `attest_uptime` the request is `ATTESTED`, and a fresh probe needs a
@@ -154,7 +188,12 @@ A failed `attest_uptime` writes nothing: the request stays
 | `uptime_summary` | view | `service_name: str` | `{service_name, checks, up, degraded, down, uptime_pct}` |
 | `list_requests` | view | — | `{requests: [...]}` |
 | `list_attestations` | view | — | `{attestations: [...]}` |
-| `stats` | view | — | `{requests, attestations, fresh_attestations}` |
+| `create_agreement` | write, payable | `service_name`, `primary_status_url`, `alternate_status_url` (empty = none), `expected_marker`, `coverage_start`, `coverage_end` (unix seconds), `payout_gen`, `beneficiary` | `{agreement_id, status, payout_amount, locked, settlement_deadline}` |
+| `settle_agreement` | write | `agreement_id: u256` | `{agreement_id, status, verdict, http_status, primary_loaded, alternate_loaded, evidence_digest, payout_amount}` |
+| `expire_agreement` | write | `agreement_id: u256` | `{agreement_id, status, refunded}` |
+| `get_agreement` | view | `agreement_id: u256` | Agreement dict |
+| `list_agreements` | view | — | `{agreements: [...]}` |
+| `stats` | view | — | `{requests, attestations, fresh_attestations, agreements, active_agreements, total_paid}` |
 
 Notes on arguments: service names are stripped and internal
 whitespace is collapsed (up to 80 characters); the lookup key is the
@@ -263,7 +302,15 @@ swapping between leader and replay), double attestation and unknown
 ids, `service_status` for an unknown service and going stale via
 warp, `uptime_summary` counting verdicts (2 of 4 `UP` is 50%) and for
 an empty service, services being independent of each other, and all
-views.
+views. The SLA tests cover the three settlement-safety rules
+directly: a later independent agreement settling on the identical
+evidence digest as a prior paid agreement, stale coverage periods
+rejected at creation and at settlement (with expiry refunding the
+provider), and settlement failing closed — alternate source loaded
+and reporting an outage, primary source unreachable or answering
+4xx, no payment, agreement still `ACTIVE` and settleable once the
+primary source returns — plus an `UP` settlement refunding the
+provider and agreement input validation. 28 tests in total.
 
 ```bash
 ./.venv/bin/python -m pytest tests/direct -q
@@ -272,6 +319,13 @@ views.
 
 ## Limitations
 
+- **Settlement reads the primary source at settlement time.** The
+  verdict is the status source's reading when `settle_agreement`
+  runs, inside the 7-day window after coverage ends; the contract
+  does not reconstruct minute-by-minute availability over the
+  window. Configure a primary source whose page reports the
+  covered period (an incident/status history page), not a bare
+  homepage.
 - **Attestations are snapshots, not a live feed.** A probe is only as
   current as its `verified_at`. Consumers must check `fresh` and
   request a new probe when the window has passed; the contract never

@@ -8,25 +8,27 @@
   — the hash the official project boilerplate pins
   (`genlayer-project-boilerplate`, `contracts/football_bets.py`), verified
   against the boilerplate on 2026-11-13. Keep the blank line after it.
-- `genvm-lint check` passes (3 checks) and validation passes: 10 methods
-  (8 view, 2 write). Note: the linter reports a newer runner is available
+- `genvm-lint check` passes (3 checks) and validation passes: 15 methods
+  (10 view, 5 write). Note: the linter reports a newer runner is available
   (`1zr6nqk...`); the contract targets the boilerplate's runner, and
   moving to a newer runner requires the renamed APIs, not just the hash —
   do not change the hash alone.
-- Direct tests: 23 passed
+- Direct tests: 28 passed
   (`./.venv/bin/python -m pytest tests/direct -q`).
 
 ## Constructor
 
 **No constructor arguments.** `__init__` takes none and only zeroes the
-two counters. Deploy from Studio (https://studio.genlayer.com/contracts,
+counters and the paid total. Deploy from Studio (https://studio.genlayer.com/contracts,
 StudioNet network) or the CLI:
 
 ```bash
 genlayer deploy --contract contracts/ServiceUptimeAttestation.py
 ```
 
-No value needs to be sent with any call. Consensus rounds (fetching
+No value needs to be sent with any call except `create_agreement`,
+which is payable and requires the attached value to equal the payout
+exactly (`payout_gen` whole GEN). Consensus rounds (fetching
 the page + model calls) run on the leader and validators; Studio shows
 the fee estimate before you confirm — if an `attest_uptime` fee looks
 wrong, do not confirm; re-check the service URL first.
@@ -135,9 +137,35 @@ Expected: reverts with `[EXPECTED]` (`request 1 is already ATTESTED`).
 
 - `list_requests()` → all requests (4 after step 7).
 - `list_attestations()` → all attestations (3 after step 7).
-- `stats()` → `{requests: 4, attestations: 3, fresh_attestations: 3}`
-  (numbers grow if you ran extra requests; `fresh_attestations` drops
-  to 0 one hour after the last attestation).
+- `stats()` → `{requests: 4, attestations: 3, fresh_attestations: 3,
+  agreements: 0, active_agreements: 0, total_paid: 0}` (numbers grow
+  if you ran extra requests; `fresh_attestations` drops to 0 one hour
+  after the last attestation).
+
+### 10. SLA agreement — create, settle, and the safety rules
+
+Use a short coverage window so the checklist finishes the same day:
+`coverage_start` = now (unix seconds), `coverage_end` = now + 3600.
+
+1. `create_agreement("Example", "https://example.com/", "", "Example Domain", <start>, <end>, 1, <beneficiary address>)`
+   with exactly 1 GEN attached → `{agreement_id: 1, status: "ACTIVE",
+   locked: 1000000000000000000, ...}`. `get_agreement(1)` confirms the
+   configured primary source and window.
+2. The same call with a stale window (`coverage_start` 60 days ago)
+   reverts with `[EXPECTED]` — stale periods cannot be covered.
+3. `settle_agreement(1)` before `coverage_end` reverts with
+   `[EXPECTED]` (window not ended).
+4. After `coverage_end` (within 7 days): `settle_agreement(1)` →
+   verdict `UP`, status `NO_PAYOUT`, the 1 GEN returns to the
+   provider. Repeat with a marker the page does not contain to see
+   verdict `DOWN`, status `PAID`, and the payout reach the
+   beneficiary; create a second identical agreement first and
+   confirm it also settles `PAID` on the same evidence digest.
+5. An agreement whose primary source URL is unreachable (but whose
+   alternate source loads) reverts `[TRANSIENT]` on settle and stays
+   `ACTIVE` with funds locked — the alternate source alone never
+   pays. After `coverage_end` + 7 days, `settle_agreement` reverts
+   `[EXPECTED]` (stale) and `expire_agreement` refunds the provider.
 
 ## If something looks wrong
 
